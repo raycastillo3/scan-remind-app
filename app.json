@@ -2,7 +2,7 @@
   "expo": {
     "name": "Scan&Remind",
     "slug": "scan-reminder",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "scan-reminder",
@@ -13,8 +13,19 @@
       "bundleIdentifier": "com.raycastillo1.scanreminder",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false,
-        "NSCameraUsageDescription": "This app uses your camera to scan QR codes and access the information encoded in the QR code."
+        "NSCameraUsageDescription": "This app uses your camera to scan QR codes and access the information encoded in the QR code.",
+        "UIBackgroundModes": ["fetch", "remote-notification"],
+        "NSUserNotificationUsageDescription": "This app uses notifications to send you daily reminders and alerts based on your scheduled QR code content. Notifications help you stay on track with your saved reminders."
       }
+    },
+    "android": {
+      "package": "com.raycastillo1.scanreminder",
+      "permissions": [
+        "android.permission.SCHEDULE_EXACT_ALARM",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.RECEIVE_BOOT_COMPLETED",
+        "android.permission.WAKE_LOCK"
+      ]
     },
     "web": {
       "bundler": "metro",
@@ -24,7 +35,14 @@
     "plugins": [
       "expo-router",
       "expo-font",
-      "expo-web-browser"
+      "expo-web-browser",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/images/icon.png",
+          "color": "#ffffff"
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true

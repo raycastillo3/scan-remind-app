@@ -1,5 +1,7 @@
 import * as Notifications from 'expo-notifications';
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import * as TaskManager from 'expo-task-manager';
+import * as BackgroundFetch from 'expo-background-fetch';
 
 export interface ScheduledMessage {
   id: string;
@@ -9,11 +11,10 @@ export interface ScheduledMessage {
   isRecurring?: boolean;
   recurringTime?: string; // Store time as HH:MM format for daily recurring
   notificationId?: string;
-  recurringIntervalId?: NodeJS.Timeout; // For recurring interval
 }
 
 const STORAGE_KEY = 'scheduledMessages';
-const activeIntervals = new Map<string, NodeJS.Timeout>();
+const BACKGROUND_FETCH_TASK = 'background-fetch';
 
 // Configure notification handler
 Notifications.setNotificationHandler({
@@ -25,6 +26,91 @@ Notifications.setNotificationHandler({
     shouldShowList: true,
   }),
 });
+
+// Define background task for recurring notifications
+TaskManager.defineTask(BACKGROUND_FETCH_TASK, async () => {
+  try {
+    console.log('Background task running for recurring notifications');
+    await processRecurringNotifications();
+    return BackgroundFetch.BackgroundFetchResult.NewData;
+  } catch (error) {
+    console.error('Background task error:', error);
+    return BackgroundFetch.BackgroundFetchResult.Failed;
+  }
+});
+
+async function processRecurringNotifications() {
+  try {
+    const messages = await getScheduledMessages();
+    const now = new Date();
+    
+    for (const message of messages) {
+      if (message.isRecurring && message.recurringTime) {
+        const [hours, minutes] = message.recurringTime.split(':').map(Number);
+        const scheduledTime = new Date();
+        scheduledTime.setHours(hours, minutes, 0, 0);
+        
+        // If it's time for the notification (within 1 minute tolerance)
+        const timeDiff = Math.abs(now.getTime() - scheduledTime.getTime());
+        if (timeDiff <= 60000) { // 1 minute tolerance
+          await sendNotification(message.name, message.content);
+          
+          // Schedule next occurrence
+          await scheduleNextRecurringNotification(message);
+        }
+      }
+    }
+  } catch (error) {
+    console.error('Error processing recurring notifications:', error);
+  }
+}
+
+async function sendNotification(title: string, body: string) {
+  try {
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title,
+        body,
+        data: { qrContent: body },
+      },
+      trigger: null, // Send immediately
+    });
+  } catch (error) {
+    console.error('Error sending notification:', error);
+  }
+}
+
+async function scheduleNextRecurringNotification(message: ScheduledMessage) {
+  try {
+    if (!message.recurringTime) return;
+    
+    const [hours, minutes] = message.recurringTime.split(':').map(Number);
+    const nextTime = new Date();
+    nextTime.setHours(hours, minutes, 0, 0);
+    nextTime.setDate(nextTime.getDate() + 1);
+    
+    // Cancel existing notification if any
+    if (message.notificationId) {
+      await Notifications.cancelScheduledNotificationAsync(message.notificationId);
+    }
+    
+    // Schedule next notification
+    const notificationId = await Notifications.scheduleNotificationAsync({
+      content: {
+        title: message.name,
+        body: `Link: ${message.content}`,
+        data: { qrContent: message.content },
+      },
+      trigger: nextTime as any,
+    });
+    
+    // Update the message with new notification ID
+    await updateNotificationId(message.id, notificationId);
+    
+  } catch (error) {
+    console.error('Error scheduling next recurring notification:', error);
+  }
+}
 
 export async function checkNotificationPermissions(): Promise<boolean> {
   try {
@@ -61,58 +147,33 @@ export async function scheduleMessage(
     console.log('Notification permission status:', status);
     
     let notificationId: string | undefined;
-    let recurringIntervalId: NodeJS.Timeout | undefined;
     
     if (status === 'granted') {
       console.log('Notification permissions granted, scheduling notification...');
       try {
         if (isRecurring) {
-          // Set up recurring notification scheduling
-          const now = new Date();
-          const baseTime = new Date(scheduledTime);
+          // For recurring notifications, schedule the next occurrence
+          const [hours, minutes] = [scheduledTime.getHours(), scheduledTime.getMinutes()];
+          const nextTime = new Date();
+          nextTime.setHours(hours, minutes, 0, 0);
           
-          // Calculate next occurrence
-          let nextOccurrence = new Date(baseTime);
-          if (nextOccurrence <= now) {
-            nextOccurrence.setDate(nextOccurrence.getDate() + 1);
+          // If the time has already passed today, schedule for tomorrow
+          if (nextTime <= new Date()) {
+            nextTime.setDate(nextTime.getDate() + 1);
           }
           
-          console.log('Scheduling recurring notification for:', nextOccurrence);
+          console.log('Scheduling recurring notification for:', nextTime);
           
-          // Schedule the first notification
           notificationId = await Notifications.scheduleNotificationAsync({
             content: {
               title: name,
               body: `Link: ${content}`,
               data: { qrContent: content },
             },
-            trigger: nextOccurrence as any,
+            trigger: nextTime as any,
           });
           
           console.log('Recurring notification scheduled with ID:', notificationId);
-          
-          // Set up interval for future notifications (24 hours = 86400000 ms)
-          const scheduleNext = async () => {
-            const nextTime = new Date();
-            nextTime.setHours(baseTime.getHours(), baseTime.getMinutes(), 0, 0);
-            nextTime.setDate(nextTime.getDate() + 1);
-            
-            try {
-              await Notifications.scheduleNotificationAsync({
-                content: {
-                  title: name,
-                  body: `Link: ${content}`,
-                  data: { qrContent: content },
-                },
-                trigger: nextTime as any,
-              });
-            } catch (error) {
-              console.warn('Failed to schedule recurring notification:', error);
-            }
-          };
-          
-          // Start the recurring interval
-          recurringIntervalId = setInterval(scheduleNext, 86400000) as unknown as NodeJS.Timeout; // 24 hours
         } else {
           // Single notification
           const now = new Date();
@@ -148,18 +209,12 @@ export async function scheduleMessage(
       isRecurring,
       recurringTime: isRecurring ? `${scheduledTime.getHours().toString().padStart(2, '0')}:${scheduledTime.getMinutes().toString().padStart(2, '0')}` : undefined,
       notificationId,
-      recurringIntervalId,
     };
 
     const existingMessages = await getScheduledMessages();
     console.log('Existing messages before save:', existingMessages.length);
     const updatedMessages = [...existingMessages, message];
     await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(updatedMessages));
-    
-    // Store the interval reference for cleanup
-    if (recurringIntervalId) {
-      activeIntervals.set(message.id, recurringIntervalId);
-    }
     
     console.log('Message saved successfully. Total messages:', updatedMessages.length);
   } catch (error) {
@@ -202,13 +257,6 @@ export async function deleteScheduledMessage(id: string): Promise<void> {
     if (messageToDelete?.notificationId) {
       await Notifications.cancelScheduledNotificationAsync(messageToDelete.notificationId);
     }
-    
-    // Clear recurring interval
-    const intervalId = activeIntervals.get(id);
-    if (intervalId) {
-      clearInterval(intervalId);
-      activeIntervals.delete(id);
-    }
 
     const updatedMessages = messages.filter(msg => msg.id !== id);
     await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(updatedMessages));
@@ -222,12 +270,6 @@ export async function clearAllScheduledMessages(): Promise<void> {
   try {
     // Cancel all scheduled notifications
     await Notifications.cancelAllScheduledNotificationsAsync();
-    
-    // Clear all recurring intervals
-    activeIntervals.forEach((intervalId) => {
-      clearInterval(intervalId);
-    });
-    activeIntervals.clear();
     
     // Clear storage
     await AsyncStorage.removeItem(STORAGE_KEY);
@@ -256,39 +298,60 @@ export async function updateMessageName(id: string, newName: string): Promise<vo
   }
 }
 
-// Initialize active intervals on app start
-export async function initializeRecurringSchedules(): Promise<void> {
+async function updateNotificationId(messageId: string, notificationId: string): Promise<void> {
   try {
     const messages = await getScheduledMessages();
+    const messageIndex = messages.findIndex(msg => msg.id === messageId);
     
-    messages.forEach((message) => {
-      if (message.isRecurring && message.recurringTime) {
-        const [hours, minutes] = message.recurringTime.split(':').map(Number);
-        
-        const scheduleNext = async () => {
-          const nextTime = new Date();
-          nextTime.setHours(hours, minutes, 0, 0);
-          nextTime.setDate(nextTime.getDate() + 1);
-          
-          try {
-            await Notifications.scheduleNotificationAsync({
-              content: {
-                title: 'Daily QR Reminder',
-                body: `Link: ${message.content}`,
-                data: { qrContent: message.content },
-              },
-              trigger: nextTime as any,
-            });
-          } catch (error) {
-            console.warn('Failed to schedule recurring notification:', error);
-          }
-        };
-        
-        const intervalId = setInterval(scheduleNext, 86400000) as unknown as NodeJS.Timeout;
-        activeIntervals.set(message.id, intervalId);
-      }
+    if (messageIndex !== -1) {
+      messages[messageIndex].notificationId = notificationId;
+      await AsyncStorage.setItem(STORAGE_KEY, JSON.stringify(messages));
+    }
+  } catch (error) {
+    console.error('Error updating notification ID:', error);
+  }
+}
+
+// Initialize background fetch and recurring schedules on app start
+export async function initializeRecurringSchedules(): Promise<void> {
+  try {
+    // Register background fetch task
+    await BackgroundFetch.registerTaskAsync(BACKGROUND_FETCH_TASK, {
+      minimumInterval: 15 * 60, // 15 minutes minimum
+      stopOnTerminate: false,
+      startOnBoot: true,
     });
+    
+    // Set background fetch options
+    await BackgroundFetch.setMinimumIntervalAsync(15 * 60);
+    
+    // Process any pending recurring notifications
+    await processRecurringNotifications();
+    
+    console.log('Recurring schedules initialized successfully');
   } catch (error) {
     console.error('Error initializing recurring schedules:', error);
+  }
+}
+
+// Function to manually trigger recurring notification processing
+export async function manualProcessRecurringNotifications(): Promise<void> {
+  await processRecurringNotifications();
+}
+
+// Test function to send a notification immediately (for testing)
+export async function testNotification(title: string = 'Test', body: string = 'This is a test notification'): Promise<void> {
+  try {
+    await Notifications.scheduleNotificationAsync({
+      content: {
+        title,
+        body,
+        data: { qrContent: body },
+      },
+      trigger: null, // Send immediately
+    });
+    console.log('Test notification sent successfully');
+  } catch (error) {
+    console.error('Error sending test notification:', error);
   }
 }

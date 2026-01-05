@@ -299,6 +299,8 @@ export default function ScheduleTab() {
         onClose={() => setShowSettingsModal(false)}
       />
 
+
+
       {/* Edit Name Modal */}
       <Modal
         visible={editingMessage !== null}
